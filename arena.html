@@ -1,0 +1,205 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Duskspire Arena</title>
+<style>html,body{margin:0;height:100%;background:#0d0b16;overflow:hidden;touch-action:none}</style>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/phaser/3.80.1/phaser.min.js"></script>
+</head>
+<body>
+<script>
+// ===== EDIT THIS BLOCK: names, lines, and stats =====
+const CFG = {
+  title: 'DUSKSPIRE',
+  enemy: 'Hollow', currency: 'Crowns',
+  enemyHp: 3, enemySpeed: 45, spawnMs: 2500,
+  killsPerRank: 8                      // kills needed for each rank up
+};
+const HEROES = [
+  { name: 'Kael', art: 'Hollow Art', color: 0xb89cff, hp: 80, speed: 140, range: 55, cd: 300,
+    ranks: ['Touched', 'Warped', 'Wraithbound', 'Hollowed', 'Voidborn', 'Abyssal'],
+    intro: 'Who decided this was my arena?',
+    death: 'Another candidate gone.\nTap to try again.' },
+  { name: 'Kyle', art: 'Divine Art', color: 0xffd98a, hp: 120, speed: 115, range: 75, cd: 450,
+    ranks: ['Acolyte', 'Devout', 'Blessed', 'Exalted', 'Ascendant', 'Seraphic'],
+    intro: 'Hold the line. Purge the breach.',
+    death: 'The bell tolls for another cleric.\nTap to try again.' }
+];
+// =====================================================
+
+const W = 360, H = 640;
+const PORTALS = [[50, 100], [310, 100], [50, 380], [310, 380]];
+const FONT = { fontFamily: 'monospace', fontSize: '14px', color: '#ece8ff' };
+const tex = (scene, key, col, s) => {
+  if (scene.textures.exists(key)) return;
+  const g = scene.make.graphics({ add: false });
+  g.fillStyle(col).fillRect(0, 0, s, s); g.generateTexture(key, s, s);
+};
+
+class Select extends Phaser.Scene {
+  constructor() { super('Select'); }
+  create() {
+    this.add.rectangle(W / 2, H / 2, W, H, 0x0d0b16);
+    this.add.text(W / 2, 90, CFG.title, { ...FONT, fontSize: '30px' }).setOrigin(0.5);
+    this.add.text(W / 2, 135, 'Choose your fighter', { ...FONT, fontSize: '16px' }).setOrigin(0.5);
+    HEROES.forEach((h, i) => {
+      const y = 250 + i * 140;
+      const box = this.add.rectangle(W / 2, y, 290, 110, 0x211d3a).setStrokeStyle(2, h.color).setInteractive();
+      this.add.rectangle(72, y, 32, 32, h.color);
+      this.add.text(W / 2 + 24, y, h.name + '\n' + h.art + '\nHP ' + h.hp + '   Reach ' + h.range,
+        { ...FONT, fontSize: '15px', align: 'center' }).setOrigin(0.5);
+      box.on('pointerdown', () => this.scene.start('Arena', { hero: i }));
+    });
+    this.add.text(W / 2, 520, 'Drag the left side to move.\nTap HIT to attack.',
+      { ...FONT, align: 'center', color: '#9a93c4' }).setOrigin(0.5);
+  }
+}
+
+class Arena extends Phaser.Scene {
+  constructor() { super('Arena'); }
+  init(d) { this.idx = d && d.hero ? d.hero : 0; this.hd = HEROES[this.idx]; }
+
+  create() {
+    const hd = this.hd;
+    tex(this, 'hero' + this.idx, hd.color, 16); tex(this, 'enemy', 0x4be0b0, 16); tex(this, 'coin', 0xffd24a, 6);
+
+    this.add.grid(W / 2, H / 2, W, H, 40, 40, 0x17142a, 1, 0x211d3a, 1);
+    PORTALS.forEach(([x, y]) => {
+      const p = this.add.circle(x, y, 16, 0x8a4bff, 0.7);
+      this.tweens.add({ targets: p, scale: 1.25, alpha: 0.4, duration: 900, yoyo: true, repeat: -1 });
+    });
+
+    this.maxHp = hd.hp; this.hp = hd.hp; this.range = hd.range; this.rank = 0;
+    this.kills = 0; this.gold = 0; this.dead = false; this.nextAtk = 0; this.invuln = 0;
+
+    this.hero = this.physics.add.sprite(W / 2, H / 2 - 60, 'hero' + this.idx).setScale(2).setDepth(3).setCollideWorldBounds(true);
+    this.enemies = this.physics.add.group();
+    this.coins = this.physics.add.group();
+    this.physics.add.overlap(this.hero, this.enemies, () => this.hurt());
+    this.physics.add.overlap(this.hero, this.coins, (h, c) => { c.destroy(); this.gold++; this.refresh(); });
+
+    // HUD
+    this.add.rectangle(8, 14, 120, 8, 0x3a3550).setOrigin(0, 0.5).setDepth(10);
+    this.hpFill = this.add.rectangle(8, 14, 120, 8, 0xe0485a).setOrigin(0, 0.5).setDepth(11);
+    this.add.text(W - 8, 6, CFG.title, FONT).setOrigin(1, 0).setDepth(10);
+    this.hud = this.add.text(8, 26, '', FONT).setDepth(10);
+    const intro = this.add.text(W / 2, 200, '"' + hd.intro + '"', { ...FONT, align: 'center', wordWrap: { width: 300 } }).setOrigin(0.5).setDepth(10);
+    this.tweens.add({ targets: intro, alpha: 0, delay: 3000, duration: 800 });
+    this.refresh();
+
+    // Controls: drag on the left half to move, tap the button to attack
+    this.stick = { id: null, ox: 0, oy: 0, vx: 0, vy: 0 };
+    const base = this.add.circle(0, 0, 44, 0xffffff, 0.12).setVisible(false).setDepth(10);
+    const knob = this.add.circle(0, 0, 20, 0xffffff, 0.35).setVisible(false).setDepth(10);
+    this.input.on('pointerdown', p => {
+      if (p.x < W / 2 && p.y > H * 0.35 && this.stick.id === null) {
+        Object.assign(this.stick, { id: p.id, ox: p.x, oy: p.y, vx: 0, vy: 0 });
+        base.setPosition(p.x, p.y).setVisible(true); knob.setPosition(p.x, p.y).setVisible(true);
+      }
+    });
+    this.input.on('pointermove', p => {
+      if (p.id !== this.stick.id) return;
+      const dx = p.x - this.stick.ox, dy = p.y - this.stick.oy, d = Math.hypot(dx, dy) || 1, m = Math.min(d, 44);
+      this.stick.vx = dx / d * m / 44; this.stick.vy = dy / d * m / 44;
+      knob.setPosition(this.stick.ox + dx / d * m, this.stick.oy + dy / d * m);
+    });
+    this.input.on('pointerup', p => {
+      if (p.id !== this.stick.id) return;
+      Object.assign(this.stick, { id: null, vx: 0, vy: 0 }); base.setVisible(false); knob.setVisible(false);
+    });
+    this.add.circle(W - 60, H - 70, 36, 0xffffff, 0.2).setStrokeStyle(2, 0xffffff, 0.6).setDepth(10)
+      .setInteractive().on('pointerdown', () => this.attack());
+    this.add.text(W - 60, H - 70, 'HIT', FONT).setOrigin(0.5).setDepth(11);
+
+    // Keyboard, for testing on a computer
+    this.cur = this.input.keyboard.createCursorKeys();
+    this.keys = this.input.keyboard.addKeys('W,A,S,D,SPACE');
+    this.keys.SPACE.on('down', () => this.attack());
+
+    this.time.addEvent({ delay: CFG.spawnMs, loop: true, callback: () => this.spawn() });
+  }
+
+  spawn() {
+    if (this.dead) return;
+    const [x, y] = Phaser.Utils.Array.GetRandom(PORTALS);
+    const e = this.enemies.create(x, y, 'enemy').setScale(2).setDepth(2);
+    e.hp = CFG.enemyHp;
+  }
+
+  attack() {
+    const t = this.time.now;
+    if (this.dead || t < this.nextAtk) return;
+    this.nextAtk = t + this.hd.cd;
+    const ring = this.add.circle(this.hero.x, this.hero.y, this.range, this.hd.color, 0.3).setDepth(5);
+    this.tweens.add({ targets: ring, alpha: 0, scale: 1.3, duration: 150, onComplete: () => ring.destroy() });
+    this.cameras.main.shake(60, 0.004);
+    this.enemies.getChildren().slice().forEach(e => {
+      if (Phaser.Math.Distance.Between(e.x, e.y, this.hero.x, this.hero.y) > this.range) return;
+      e.hp--; e.setTint(0xffffff);
+      this.time.delayedCall(80, () => e.active && e.clearTint());
+      const a = Phaser.Math.Angle.Between(this.hero.x, this.hero.y, e.x, e.y);
+      e.x += Math.cos(a) * 14; e.y += Math.sin(a) * 14;
+      if (e.hp <= 0) {
+        this.coins.create(e.x, e.y, 'coin').setScale(2).setDepth(1);
+        e.destroy(); this.kills++; this.checkRank();
+      }
+    });
+    this.refresh();
+  }
+
+  checkRank() {
+    const r = Math.min(5, Math.floor(this.kills / CFG.killsPerRank));
+    if (r <= this.rank) return;
+    this.rank = r; this.maxHp += 10; this.hp = Math.min(this.maxHp, this.hp + 25); this.range = this.hd.range + 3 * r;
+    const t = this.add.text(W / 2, 260, 'Rank up: ' + this.hd.ranks[r], { ...FONT, fontSize: '20px' }).setOrigin(0.5).setDepth(15);
+    this.tweens.add({ targets: t, y: 230, alpha: 0, duration: 1600, onComplete: () => t.destroy() });
+  }
+
+  hurt() {
+    const t = this.time.now;
+    if (this.dead || t < this.invuln) return;
+    this.invuln = t + 600; this.hp -= 10;
+    this.hero.setTint(0xff6677); this.time.delayedCall(150, () => this.hero.clearTint());
+    this.cameras.main.shake(100, 0.008);
+    this.refresh();
+    if (this.hp <= 0) this.die();
+  }
+
+  die() {
+    this.dead = true; this.physics.pause();
+    this.add.rectangle(W / 2, H / 2, W, H, 0x000000, 0.65).setDepth(20);
+    this.add.text(W / 2, H / 2, this.hd.death + '\n\nRank ' + this.hd.ranks[this.rank] + '\nKills ' + this.kills + '   ' + CFG.currency + ' ' + this.gold,
+      { ...FONT, fontSize: '16px', align: 'center', wordWrap: { width: 300 } }).setOrigin(0.5).setDepth(21);
+    this.time.delayedCall(500, () => this.input.once('pointerdown', () => this.scene.start('Select')));
+  }
+
+  refresh() {
+    this.hpFill.setScale(Math.max(0, this.hp) / this.maxHp, 1);
+    this.hud.setText(this.hd.name + '  ' + this.hd.ranks[this.rank] + '\nKills ' + this.kills + '   ' + CFG.currency + ' ' + this.gold);
+  }
+
+  update() {
+    if (this.dead) return;
+    let vx = this.stick.vx, vy = this.stick.vy;
+    if (this.keys.A.isDown || this.cur.left.isDown) vx = -1;
+    if (this.keys.D.isDown || this.cur.right.isDown) vx = 1;
+    if (this.keys.W.isDown || this.cur.up.isDown) vy = -1;
+    if (this.keys.S.isDown || this.cur.down.isDown) vy = 1;
+    const len = Math.hypot(vx, vy), s = len > 1 ? 1 / len : 1;
+    this.hero.setVelocity(vx * s * this.hd.speed, vy * s * this.hd.speed);
+    const speed = CFG.enemySpeed * (1 + Math.min(this.kills, 40) * 0.015);
+    this.enemies.getChildren().forEach(e => this.physics.moveToObject(e, this.hero, speed));
+  }
+}
+
+new Phaser.Game({
+  type: Phaser.AUTO, width: W, height: H, backgroundColor: '#0d0b16', pixelArt: true,
+  physics: { default: 'arcade' },
+  scale: { mode: Phaser.Scale.FIT, autoCenter: Phaser.Scale.CENTER_BOTH },
+  input: { activePointers: 3 },
+  scene: [Select, Arena]
+});
+</script>
+</body>
+</html>
